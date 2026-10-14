@@ -2,12 +2,26 @@ name: Update Actions Dataset
 
 on:
   schedule:
-    - cron: "37 */2 * * 6,0" # Every 2 hours on Saturday & Sunday
+    # Every 2 hours, Friday through Sunday. A full refresh needs one run per
+    # group — 10 runs for -group-count 10 — but GitHub drops a majority of the
+    # scheduled slots: the Sat+Sun window delivers only 8–9 runs, which is why
+    # every cycle since 2026-09-26 died one or two runs short of merge. Friday
+    # supplies the missing headroom. The window stays at three days because an
+    # unfinished cycle is abandoned once it is 3 days stale; a fourth day would
+    # have the cycle discard itself mid-flight.
+    - cron: "37 */2 * * 5,6,0"
   workflow_dispatch:
 
 permissions:
   contents: write
   actions: write
+
+# Progress lives in a single cache entry that each run restores and rewrites.
+# Two runs at once would both restore the same state, process the same group,
+# and burn double the API calls against the same rate limit.
+concurrency:
+  group: update-actions
+  cancel-in-progress: false
 
 jobs:
   update:
@@ -42,10 +56,28 @@ jobs:
           restore-keys: |
             backfill-state-
 
+      - name: Note previous merge date
+        id: prev-merge
+        run: |
+          # Recorded before the indexer runs, because the indexer overwrites
+          # .merge-done when it merges. "Check merge status" needs the previous
+          # value to tell a marker this run wrote from one it inherited.
+          marker=catalog/.github/data/.merge-done
+          echo "date=$(cat "$marker" 2>/dev/null || true)" >> $GITHUB_OUTPUT
+
       - name: Run indexer
         working-directory: catalog
         env:
           GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
+        # One group per run, so this number is also how many runs a refresh
+        # cycle needs — and that must stay below what a Fri–Sun window actually
+        # delivers. It is bounded from below too: a single group costs ~3.1k
+        # API calls against a 5k/hour token, so fewer than 7 groups would spend
+        # most of the run sleeping on rate limits.
+        #
+        # Do NOT lower it without deleting catalog/.github/data/partial/ first.
+        # MergePartials globs group-*.json, so the leftover files of a larger
+        # split would keep being merged into the dataset forever.
         run: .github/bin/update-actions-linux-amd64 -group-count 10
 
       - name: Save state cache
@@ -57,24 +89,69 @@ jobs:
 
       - name: Check merge status
         id: merge
+        env:
+          PREV_MERGE: ${{ steps.prev-merge.outputs.date }}
         run: |
           # .merge-done lives in the cached data dir, so it survives in the
-          # cache long after the run that wrote it. Only a marker dated today
-          # proves this run reached merge; a stale one would otherwise make a
-          # week with no update look successful.
+          # cache long after the run that wrote it. A marker dated today is not
+          # enough: a run that restores the state of a same-day merge inherits
+          # that run's marker, and on 2026-09-13 and 09-20 the date-only check
+          # claimed a merge this run had not done — the push step then failed on
+          # an unchanged file, reporting a phantom error for a dataset that had
+          # already been published hours earlier. Comparing against the value
+          # seen before the indexer ran is what makes "this run merged" mean
+          # this run.
           marker=catalog/.github/data/.merge-done
           today=$(date -u +%F)
+          before="$PREV_MERGE"
 
-          if [ -f "$marker" ] && [ "$(cat "$marker")" = "$today" ]; then
+          if [ -f "$marker" ] && [ "$(cat "$marker")" = "$today" ] && [ "$(cat "$marker")" != "$before" ]; then
             echo "done=true" >> $GITHUB_OUTPUT
-            echo "Fresh merge marker ($today) — this run merged."
+            echo "Fresh merge marker ($today) written by this run."
           else
             echo "done=false" >> $GITHUB_OUTPUT
-            if [ -f "$marker" ]; then
-              echo "Stale merge marker ($(cat "$marker")) — this run did not merge."
-            else
+            if [ ! -f "$marker" ]; then
               echo "No merge marker — this run did not merge."
+            elif [ "$(cat "$marker")" = "$today" ]; then
+              echo "Merge marker ($today) predates this run — another run already merged and pushed today."
+            else
+              echo "Stale merge marker ($(cat "$marker")) — this run did not merge."
             fi
+          fi
+
+      - name: Assert dataset stays fresh
+        if: steps.merge.outputs.done != 'true'
+        run: |
+          # Not merging is the normal case: a cycle needs ten runs and each one
+          # advances a single group. A whole cycle passing without a merge is
+          # not normal, and it is exactly how this pipeline went four weeks
+          # without publishing while every run still reported success — nothing
+          # failed, so nothing alerted. Fail instead, so a stalled cycle shows
+          # up as a red run within a week instead of being noticed by hand.
+          marker=catalog/.github/data/.merge-done
+
+          if [ ! -f "$marker" ]; then
+            echo "::error::No merge marker at all — no cycle has ever completed"
+            exit 1
+          fi
+
+          last=$(cat "$marker")
+          # The marker holds a UTC date; an unparseable one means the file
+          # rather than the schedule is what broke.
+          last_epoch=$(date -u -d "$last" +%s) || {
+            echo "::error::Unparseable merge marker: '$last'"
+            exit 1
+          }
+
+          age=$(( ( $(date -u +%s) - last_epoch ) / 86400 ))
+          echo "Last merge: $last (${age}d ago)"
+
+          # A healthy pipeline merges once per weekend, so the marker is never
+          # more than 7 days old on a scheduled run. Older than that means
+          # cycles are starting but never reaching merge.
+          if [ "$age" -gt 7 ]; then
+            echo "::error::Dataset not updated in ${age} days — cycles are not reaching merge"
+            exit 1
           fi
 
       - name: Verify dataset file

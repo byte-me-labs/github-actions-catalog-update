@@ -3,12 +3,12 @@ name: Update Actions Dataset
 on:
   schedule:
     # Every 2 hours, Friday through Sunday. A full refresh needs one run per
-    # group — 10 runs for -group-count 10 — but GitHub drops a majority of the
-    # scheduled slots: the Sat+Sun window delivers only 8–9 runs, which is why
-    # every cycle since 2026-09-26 died one or two runs short of merge. Friday
-    # supplies the missing headroom. The window stays at three days because an
-    # unfinished cycle is abandoned once it is 3 days stale; a fourth day would
-    # have the cycle discard itself mid-flight.
+    # group — 8 runs for -group-count 8 — but GitHub drops a majority of the
+    # scheduled slots, delivering roughly 8 runs in this window. Friday is
+    # included because Saturday+Sunday alone comes up short. An unfinished
+    # cycle now survives the gap to the next Friday: the indexer abandons it
+    # only after 6 days without progress, so a weekend that falls short resumes
+    # instead of discarding the groups it already completed.
     - cron: "37 */2 * * 5,6,0"
   workflow_dispatch:
 
@@ -70,15 +70,20 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.ACTIONS_PAT }}
         # One group per run, so this number is also how many runs a refresh
-        # cycle needs — and that must stay below what a Fri–Sun window actually
-        # delivers. It is bounded from below too: a single group costs ~3.1k
-        # API calls against a 5k/hour token, so fewer than 7 groups would spend
-        # most of the run sleeping on rate limits.
+        # cycle needs. Through November GitHub delivered 10 runs in the Fri–Sun
+        # window; since 2026-11-27 it delivers ~8, which is why every cycle
+        # died at group 7/10 and the dataset stopped publishing. Eight groups
+        # fit the observed delivery rate with no discovery pass wasted on a
+        # restart. It is bounded from below too: a single group costs ~3.9k
+        # API calls against a 5k/hour token (the discovery run also spends
+        # ~280 on listing), so fewer than 7 groups would spend most of the run
+        # sleeping on rate limits.
         #
-        # Do NOT lower it without deleting catalog/.github/data/partial/ first.
-        # MergePartials globs group-*.json, so the leftover files of a larger
-        # split would keep being merged into the dataset forever.
-        run: .github/bin/update-actions-linux-amd64 -group-count 10
+        # The indexer now clears catalog/.github/data/partial/ at the start of
+        # each cycle, so changing this number is safe. (MergePartials globs
+        # group-*.json, so before that fix a smaller split would keep merging
+        # the leftover higher-numbered files forever.)
+        run: .github/bin/update-actions-linux-amd64 -group-count 8
 
       - name: Save state cache
         if: always()

@@ -127,12 +127,18 @@ jobs:
       - name: Assert dataset stays fresh
         if: steps.merge.outputs.done != 'true'
         run: |
-          # Not merging is the normal case: a cycle needs ten runs and each one
+          # Not merging is the normal case: a cycle needs eight runs and each one
           # advances a single group. A whole cycle passing without a merge is
           # not normal, and it is exactly how this pipeline went four weeks
           # without publishing while every run still reported success — nothing
           # failed, so nothing alerted. Fail instead, so a stalled cycle shows
           # up as a red run within a week instead of being noticed by hand.
+          #
+          # While the dataset is catching up after a stall, a healthy cycle can
+          # advance one group per run for several days while the last merge is
+          # already more than a week old. In that case the state file shows an
+          # unfinished cycle whose last_progress_at was just refreshed by the
+          # indexer; treat it as healthy instead of reporting a phantom stall.
           marker=catalog/.github/data/.merge-done
 
           if [ ! -f "$marker" ]; then
@@ -153,8 +159,23 @@ jobs:
 
           # A healthy pipeline merges once per weekend, so the marker is never
           # more than 7 days old on a scheduled run. Older than that means
-          # cycles are starting but never reaching merge.
+          # cycles are starting but never reaching merge — unless an unfinished
+          # cycle is actively advancing right now.
           if [ "$age" -gt 7 ]; then
+            state=catalog/.github/data/state.json
+            phase=$(jq -r '.phase // "-"' "$state" 2>/dev/null || echo "-")
+            progress=$(jq -r '.last_progress_at // "-"' "$state" 2>/dev/null || echo "-")
+
+            if { [ "$phase" = "process" ] || [ "$phase" = "merge" ]; } && [ "$progress" != "-" ] && [ -n "$progress" ]; then
+              if progress_epoch=$(date -u -d "$progress" +%s 2>/dev/null); then
+                progress_age=$(( $(date -u +%s) - progress_epoch ))
+                if [ "$progress_age" -le 86400 ]; then
+                  echo "Cycle is advancing (last progress ${progress_age}s ago) — not failing this run; the merge will publish when the cycle completes."
+                  exit 0
+                fi
+              fi
+            fi
+
             echo "::error::Dataset not updated in ${age} days — cycles are not reaching merge"
             exit 1
           fi
